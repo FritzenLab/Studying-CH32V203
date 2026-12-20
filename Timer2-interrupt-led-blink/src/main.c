@@ -2,8 +2,16 @@
 #include "debug.h"
 
 volatile uint32_t tick10ms = 0;
+volatile uint32_t tickButton = 0;
+volatile uint32_t currentTickButton = 0;
 volatile uint8_t toggleLED = 0;
 volatile uint8_t readButton = 0;
+volatile uint8_t justPressed = 0;
+volatile uint8_t oldButtonState = 1;
+volatile uint8_t debounceCounter = 30;
+#define LED_PIN GPIO_Pin_2
+#define LED_ACTIVE_HIGH 1          // set to 0 if the LED is wired to 3V3 (lit when the pin is LOW)
+static uint8_t ledState = 0;       
 
 // https://github.com/openwch/ch32v20x/blob/main/EVT/EXAM/SRC/Peripheral/inc/ch32v20x.h
 // TIM2 IRQ handler declaration required by the WCH RISC-V interrupt ABI.
@@ -19,6 +27,7 @@ void TIM2_IRQHandler(void)
         TIM_ClearITPendingBit(TIM2, TIM_IT_Update);
 
         tick10ms++;
+        tickButton++;
         if(tick10ms > 19){
             tick10ms= 0;
             toggleLED = 1;   
@@ -33,7 +42,7 @@ void timerInit()
     // Enable the APB1 clock supplying TIM2.
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
 
-    timer.TIM_Prescaler = 1799;
+    timer.TIM_Prescaler = 14399; // For a 18MHz clock and 100uS, 1799. For 144MHz clock and 100us, 14399
     timer.TIM_Period = 99;
     timer.TIM_ClockDivision = TIM_CKD_DIV1;
     timer.TIM_CounterMode = TIM_CounterMode_Up;
@@ -75,27 +84,58 @@ void Button_Init(void)
 void Output_Init(void){
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
     GPIO_InitTypeDef GPIO_InitStructure = {0};
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_2;
+    GPIO_InitStructure.GPIO_Pin = LED_PIN;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOB, &GPIO_InitStructure);
 }
+static void LED_Control(uint8_t on)
+{
+    ledState = on;
+    uint8_t level = LED_ACTIVE_HIGH ? on : !on;
+    // GPIO_WriteBit takes a BitAction (Bit_RESET / Bit_SET):
+    // https://github.com/openwch/ch32v20x/blob/main/EVT/EXAM/SRC/Peripheral/inc/ch32v20x_gpio.h
+    GPIO_WriteBit(GPIOB, GPIO_Pin_2, level ? Bit_SET : Bit_RESET);
+}
+
+static void LED_Toggle(void)
+{
+    LED_Control(!ledState);
+}
 int main(void) {
-    RCC->CFGR0 |= RCC_HPRE_DIV8; // from 144MHz to 18MHz ( /8 )
+    RCC->CFGR0 |= RCC_HPRE_DIV1; // DIV1 is 144MHz. DIV8 is from 144MHz to 18MHz ( /8 )
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1);
     timerInit();
     Button_Init();
     Output_Init();
 
-    uint8_t ledState = 0;
+    uint8_t enterBlink = 0;
     while (1) {
         readButton = GPIO_ReadInputDataBit(GPIOC, GPIO_Pin_14);
 
-        if(toggleLED && !readButton){
-            ledState ^= 1;
-            GPIO_WriteBit(GPIOB, GPIO_Pin_2, ledState);
-            toggleLED= 0;
-        }   
+        // Push button debounce: only starts when the button is pressed
+        // and was not pressed immediately before
+        if(readButton == 0 && oldButtonState == 1){
+            currentTickButton = tickButton;
+            oldButtonState = readButton;
+            justPressed = 1;
+            enterBlink = !enterBlink;  
+        }
+        // This finishes the debounce timing and allows/disallows LED blinking
+        if(((tickButton - currentTickButton) >= debounceCounter) && justPressed == 1){
+            oldButtonState = 1;                      
+            justPressed = 0;
+
+            // Blinking was just stopped -> force the LED off
+            if(enterBlink == 0){
+                LED_Control(0);   // blinking stopped -> LED off
+            }
+
+        }
+        if(toggleLED && enterBlink){
+            LED_Toggle();
+            toggleLED = 0;
+        }
         
     }
     return 0;
